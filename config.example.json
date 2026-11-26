@@ -1,0 +1,27 @@
+{
+  "defaultMode": "auto",
+  "connectTimeoutMs": 750,
+  "noProxy": [
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    ".local",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16"
+  ],
+  "profiles": [
+    {
+      "name": "vpn",
+      "label": "Local VPN socks proxy",
+      "url": "http://127.0.0.1:8080"
+    },
+    {
+      "name": "cloud",
+      "label": "Cloud exit proxy",
+      "url": "http://127.0.0.1:8081",
+      "proxyTunnel": true,
+      "connectTimeoutMs": 1500
+    }
+  ]
+}

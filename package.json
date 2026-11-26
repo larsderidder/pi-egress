@@ -1,0 +1,19 @@
+{
+  "name": "pi-egress",
+  "version": "0.1.0",
+  "description": "Pi extension that routes the agent's network egress through configurable proxy profiles",
+  "type": "module",
+  "dependencies": {
+    "undici": "8.12.3"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.5.2",
+    "typebox": "1.3.27",
+    "typescript": "5.9.3"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}
