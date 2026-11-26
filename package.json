@@ -2,6 +2,7 @@
   "name": "pi-egress",
   "version": "0.1.0",
   "description": "Pi extension that routes the agent's network egress through configurable proxy profiles",
+  "license": "MIT",
   "type": "module",
   "dependencies": {
     "undici": "8.12.3"
