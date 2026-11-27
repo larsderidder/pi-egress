@@ -2,8 +2,35 @@
   "name": "pi-egress",
   "version": "0.1.0",
   "description": "Pi extension that routes the agent's network egress through configurable proxy profiles",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/larsderidder/pi-egress.git"
+  },
   "license": "MIT",
   "type": "module",
+  "keywords": [
+    "pi-package",
+    "proxy",
+    "egress"
+  ],
+  "files": [
+    "index.ts",
+    "src/**/*.ts",
+    "config.example.json"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "test:package": "node --test test/package.test.mjs",
+    "prepack": "npm run check && npm test"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
   "dependencies": {
     "undici": "8.12.3"
   },
