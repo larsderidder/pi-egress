@@ -79,9 +79,3 @@ npm pack
 `npm pack` checks types and runs the tests, including the package installation test, before creating the npm tarball. The package ships TypeScript modules, which Pi loads directly, and declares undici as a runtime dependency. Pi supplies the host API and TypeBox.
 
 The installation test registers the tarball with `pi install` in a temporary Pi configuration and checks extension loading and `/egress` through RPC without calling a model. Run it on its own with `npm run test:package`.
-
-## Releases
-
-Commit the package version to `main`, then push a matching `v<version>` tag. The [publish workflow](.github/workflows/publish.yml) verifies the tag and tests the package before producing a tarball. After approval in the protected `npm` environment, it submits that same tarball to npm using OIDC. Approve the staged package on npm with 2FA to make the release public.
-
-The npm trusted publisher must authorize `publish.yml` and the `npm` environment for staging. No npm token is stored in GitHub. A manual workflow run verifies the package without submitting it to npm.
