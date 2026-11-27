@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -68,10 +68,32 @@ test("npm tarball installs and loads as a Pi package", { timeout: 120_000 }, asy
   ]);
 
   const consumer = join(directory, "consumer");
-  // Pi suppresses peer installation and supplies its own host modules when loading extensions.
+  const sourceLock = JSON.parse(await readFile(join(root, "package-lock.json"), "utf8"));
+  const manifest = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
+  const tarball = `file:${join(directory, archive.filename)}`;
+  const dependencies = { "pi-egress": tarball };
+  const packages = { "": { dependencies } };
+  // npm ci caches locked tarballs, but a fresh cache need not contain registry metadata.
+  for (const [path, entry] of Object.entries(sourceLock.packages)) {
+    if (path && !entry.dev) {
+      packages[path] = entry;
+    }
+  }
+  packages["node_modules/pi-egress"] = {
+    version: manifest.version,
+    resolved: tarball,
+    integrity: archive.integrity,
+    dependencies: manifest.dependencies,
+    peerDependencies: manifest.peerDependencies,
+    engines: manifest.engines,
+  };
+  await mkdir(consumer);
+  await writeFile(join(consumer, "package.json"), JSON.stringify({ private: true, dependencies }));
+  await writeFile(join(consumer, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, requires: true, packages }));
+  // Match Pi's omitted peer installation, then verify its actual loader below.
   run("npm", [
-    "install", "--prefix", consumer, join(directory, archive.filename),
-    "--omit=dev", "--legacy-peer-deps", "--ignore-scripts", "--offline", "--no-audit", "--no-fund",
+    "ci", "--prefix", consumer, "--omit=dev", "--legacy-peer-deps",
+    "--ignore-scripts", "--offline", "--no-audit", "--no-fund",
   ], directory, env);
   const installed = join(consumer, "node_modules/pi-egress");
   await access(join(consumer, "node_modules/undici/package.json"));
