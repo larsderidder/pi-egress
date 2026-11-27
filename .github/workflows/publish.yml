@@ -43,6 +43,8 @@ jobs:
         run: |
           mkdir dist
           npm pack --pack-destination dist
+      - name: Check staging command without credentials
+        run: npm stage publish ./dist/*.tgz --dry-run --access public --ignore-scripts --offline
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: npm-package
@@ -71,4 +73,4 @@ jobs:
           name: npm-package
           path: dist
       # Publish the verified artifact without executing package lifecycle scripts with OIDC access.
-      - run: npm stage publish dist/*.tgz --access public --ignore-scripts
+      - run: npm stage publish ./dist/*.tgz --access public --ignore-scripts
