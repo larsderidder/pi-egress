@@ -1,7 +1,7 @@
 import { BlockList, connect, isIP } from "node:net";
 import { debuglog } from "node:util";
 import { Dispatcher } from "undici";
-import type { EgressConfig, ParsedMode, Profile } from "./config.ts";
+import type { EgressConfig, EgressSelection, Profile } from "./config.ts";
 
 const debug = debuglog("pi-egress");
 const privateAddresses = new BlockList();
@@ -16,8 +16,8 @@ privateAddresses.addSubnet("fc00::", 7, "ipv6");
 privateAddresses.addSubnet("fe80::", 10, "ipv6");
 
 export interface RoutingState {
-  requested: ParsedMode;
-  effective: string;
+  requested: EgressSelection;
+  effective: EgressSelection;
   directDispatcher: Dispatcher;
   profileDispatchers: Map<string, Dispatcher>;
   modelProxyDispatcher?: Dispatcher;
@@ -67,15 +67,21 @@ export class EgressDispatcher extends Dispatcher {
     if (host && isPrivateHostname(host)) {
       dispatcher = state.directDispatcher;
       debug("request route=local");
-    } else if (host && host === state.modelHostname && !state.requested.full && state.requested.routed !== "direct") {
-      dispatcher = state.modelProxyDispatcher ?? state.directDispatcher;
-      debug("request route=model");
-    } else if (state.effective === "direct") {
-      dispatcher = state.directDispatcher;
-      debug("request route=direct");
     } else {
-      dispatcher = state.profileDispatchers.get(state.effective);
-      debug("request route=%s", state.effective);
+      let profile = state.effective.requestProfile;
+      const isModel = host && host === state.modelHostname;
+      if (isModel) {
+        profile = state.effective.modelProfile;
+      }
+      if (profile === "direct") {
+        dispatcher = state.directDispatcher;
+        if (isModel && state.modelProxyDispatcher) {
+          dispatcher = state.modelProxyDispatcher;
+        }
+      } else {
+        dispatcher = state.profileDispatchers.get(profile);
+      }
+      debug("request route=%s model=%s", profile, Boolean(isModel));
     }
     if (!dispatcher) {
       throw new Error("Pi egress is blocked because no proxy is available");
@@ -137,12 +143,12 @@ export function endpointAvailable(profile: Profile, signal?: AbortSignal): Promi
 }
 
 /** Auto fails closed; a failed explicit selection leaves the previous route intact. */
-export async function resolveEffectiveMode(requested: ParsedMode, config: EgressConfig, signal?: AbortSignal): Promise<string> {
+export async function resolveEffectiveProfile(requested: string, config: EgressConfig, signal?: AbortSignal): Promise<string> {
   signal?.throwIfAborted();
-  if (requested.routed === "direct") {
+  if (requested === "direct") {
     return "direct";
   }
-  if (requested.routed === "auto") {
+  if (requested === "auto") {
     for (const profile of config.profiles) {
       const available = await endpointAvailable(profile, signal);
       signal?.throwIfAborted();
@@ -152,7 +158,7 @@ export async function resolveEffectiveMode(requested: ParsedMode, config: Egress
     }
     return "blocked";
   }
-  const profile = config.profiles.find((candidate) => candidate.name === requested.routed);
+  const profile = config.profiles.find((candidate) => candidate.name === requested);
   if (!profile) {
     throw new Error("Unknown egress profile");
   }

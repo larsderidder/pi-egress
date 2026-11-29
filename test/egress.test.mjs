@@ -32,21 +32,24 @@ async function proxyProfile(t) {
   return { name: "vpn", url: `http://127.0.0.1:${server.address().port}` };
 }
 
-test("refresh observes queued selections instead of restoring a stale mode", async (t) => {
+test("concurrent partial selections and refresh preserve both selectors", async (t) => {
   const profile = await proxyProfile(t);
   const controller = controllerFor(t, { profiles: [profile] });
   await controller.start();
-  assert.equal(controller.mode, "auto");
+  assert.deepEqual(controller.selection, { requestProfile: "auto", modelProfile: "direct" });
 
-  await Promise.all([controller.select("direct"), controller.refresh()]);
-  assert.equal(controller.mode, "direct");
-  assert.equal(controller.effectiveMode, "direct");
+  await Promise.all([
+    controller.select({ requestProfile: "direct" }),
+    controller.select({ modelProfile: "vpn" }),
+    controller.refresh(),
+  ]);
+  assert.deepEqual(controller.selection, { requestProfile: "direct", modelProfile: "vpn" });
+  assert.deepEqual(controller.effective, { requestProfile: "direct", modelProfile: "vpn" });
 
-  const selection = controller.select("auto");
-  await controller.refresh();
-  await selection;
-  assert.equal(controller.mode, "auto");
-  assert.equal(controller.effectiveMode, "vpn");
+  await controller.select({ requestProfile: "vpn" });
+  assert.deepEqual(controller.selection, { requestProfile: "vpn", modelProfile: "vpn" });
+  await controller.select({ modelProfile: "direct" });
+  assert.deepEqual(controller.selection, { requestProfile: "vpn", modelProfile: "direct" });
 });
 
 test("shutdown cancels a pending startup probe and shares its completion", async (t) => {
@@ -55,6 +58,7 @@ test("shutdown cancels a pending startup probe and shares its completion", async
   const originalProxy = process.env.HTTPS_PROXY;
   const controller = controllerFor(t, { profiles: [profile] });
   const starting = controller.start();
+  assert.throws(() => getGlobalDispatcher().dispatch({ origin: "https://public.invalid", path: "/", method: "GET" }, {}), /egress is blocked/);
   const rejected = assert.rejects(starting, /not active/);
   // Let the queued selection open its socket, but do not wait for TCP to connect.
   await Promise.resolve();
@@ -62,10 +66,10 @@ test("shutdown cancels a pending startup probe and shares its completion", async
   const repeated = controller.dispose();
   await Promise.all([disposal, repeated, rejected]);
   assert.equal(repeated, disposal);
-  assert.equal(controller.effectiveMode, "blocked");
+  assert.deepEqual(controller.effective, { requestProfile: "blocked", modelProfile: "blocked" });
   assert.equal(getGlobalDispatcher(), previous);
   assert.equal(process.env.HTTPS_PROXY, originalProxy);
-  await assert.rejects(controller.select("direct"), /not active/);
+  await assert.rejects(controller.select({ requestProfile: "direct" }), /not active/);
 });
 
 test("dispatcher and environment are borrowed at startup, not factory creation", async (t) => {
@@ -73,7 +77,7 @@ test("dispatcher and environment are borrowed at startup, not factory creation",
   const originalProxy = process.env.HTTPS_PROXY;
   const borrowed = new Agent();
   const destroyed = t.mock.method(borrowed, "destroy");
-  const controller = controllerFor(t, { defaultMode: "direct", profiles: [] });
+  const controller = controllerFor(t, { defaultRequestProfile: "direct", profiles: [] });
   t.after(async () => {
     if (originalProxy === undefined) {
       delete process.env.HTTPS_PROXY;
@@ -109,17 +113,53 @@ test("stale model hooks cannot overwrite a replacement session's environment", a
 
 test("failed startup keeps the requested route and reports the profile label", async (t) => {
   const controller = controllerFor(t, {
-    defaultMode: "direct",
+    defaultRequestProfile: "direct",
     profiles: [{ name: "vpn", label: "VPN gateway", url: "http://127.0.0.1:0" }],
   });
-  await assert.rejects(controller.start("vpn-full"), /VPN gateway.*unavailable/);
-  assert.equal(controller.mode, "vpn-full");
-  assert.equal(controller.effectiveMode, "blocked");
-  await controller.select("direct");
-  await assert.rejects(controller.select("vpn"), /VPN gateway.*unavailable/);
-  assert.equal(controller.mode, "direct", "a failed command must preserve the previous route");
-  await controller.select("direct");
+  await assert.rejects(controller.start({ requestProfile: "vpn", modelProfile: "vpn" }), /VPN gateway.*unavailable/);
+  assert.deepEqual(controller.selection, { requestProfile: "vpn", modelProfile: "vpn" });
+  assert.deepEqual(controller.effective, { requestProfile: "blocked", modelProfile: "blocked" });
+  await controller.select({ requestProfile: "direct", modelProfile: "direct" });
+  await assert.rejects(controller.select({ requestProfile: "auto", modelProfile: "vpn" }), /VPN gateway.*unavailable/);
+  assert.deepEqual(controller.selection, { requestProfile: "direct", modelProfile: "direct" });
+  assert.deepEqual(controller.effective, { requestProfile: "direct", modelProfile: "direct" });
 });
+
+
+for (const [failedSelector, otherSelector] of [
+  ["requestProfile", "modelProfile"], ["modelProfile", "requestProfile"],
+]) {
+  test(`partial ${failedSelector} recovery resolves both routes after failed startup`, async (t) => {
+    const controller = controllerFor(t, {
+      profiles: [{ name: "offline", url: "http://127.0.0.1:0" }],
+    });
+    const requested = { requestProfile: "direct", modelProfile: "direct", [failedSelector]: "offline" };
+    await assert.rejects(controller.start(requested), /unavailable/);
+    assert.deepEqual(controller.effective, { requestProfile: "blocked", modelProfile: "blocked" });
+
+    const cancellation = new AbortController();
+    cancellation.abort(new Error("recovery cancelled"));
+    await assert.rejects(controller.select({ [failedSelector]: "direct" }, cancellation.signal), /recovery cancelled/);
+    assert.deepEqual(controller.selection, requested);
+    assert.deepEqual(controller.effective, { requestProfile: "blocked", modelProfile: "blocked" });
+
+    await controller.select({ [failedSelector]: "direct" });
+    assert.deepEqual(controller.selection, { requestProfile: "direct", modelProfile: "direct" });
+    assert.deepEqual(controller.effective, { requestProfile: "direct", modelProfile: "direct" });
+  });
+
+  test(`blocked unchanged ${failedSelector} cannot be bypassed by a partial update`, async (t) => {
+    const profile = await proxyProfile(t);
+    const controller = controllerFor(t, {
+      profiles: [profile, { name: "offline", url: "http://127.0.0.1:0" }],
+    });
+    const requested = { requestProfile: "direct", modelProfile: "direct", [failedSelector]: "offline" };
+    await assert.rejects(controller.start(requested), /unavailable/);
+    await assert.rejects(controller.select({ [otherSelector]: "vpn" }), /unavailable/);
+    assert.deepEqual(controller.selection, requested);
+    assert.deepEqual(controller.effective, { requestProfile: "blocked", modelProfile: "blocked" });
+  });
+}
 
 test("initialization failure is sanitized and partial agents are released once", async (t) => {
   const flag = "PI_EGRESS_TEST_MODEL_PROXY";
@@ -139,7 +179,7 @@ test("initialization failure is sanitized and partial agents are released once",
   });
   await assert.rejects(controller.start(), { message: "Could not initialize egress proxy agents; check proxy configuration" });
   assert.throws(() => getGlobalDispatcher().dispatch({ origin: "https://public.invalid", path: "/", method: "GET" }, {}), /egress is blocked/);
-  await assert.rejects(controller.select("direct"), /Could not initialize/);
+  await assert.rejects(controller.select({ requestProfile: "direct" }), /Could not initialize/);
   const disposal = controller.dispose();
   assert.equal(controller.dispose(), disposal);
   await disposal;
@@ -153,16 +193,133 @@ test("initialization failure is sanitized and partial agents are released once",
 
 test("a cancelled selection preserves the current route and does not poison the queue", async (t) => {
   const profile = await proxyProfile(t);
-  const controller = controllerFor(t, { defaultMode: "direct", profiles: [profile] });
+  const controller = controllerFor(t, { defaultRequestProfile: "direct", profiles: [profile] });
   await controller.start();
   const cancellation = new AbortController();
-  const selection = controller.select("vpn", cancellation.signal);
+  const selection = controller.select({ requestProfile: "auto", modelProfile: "vpn" }, cancellation.signal);
   const rejected = assert.rejects(selection, /selection cancelled/);
   await Promise.resolve();
   cancellation.abort(new Error("selection cancelled"));
   await rejected;
-  assert.equal(controller.mode, "direct");
-  assert.equal(controller.effectiveMode, "direct");
-  await controller.select("vpn");
-  assert.equal(controller.mode, "vpn");
+  assert.deepEqual(controller.selection, { requestProfile: "direct", modelProfile: "direct" });
+  assert.deepEqual(controller.effective, { requestProfile: "direct", modelProfile: "direct" });
+  await controller.select({ modelProfile: "vpn" });
+  assert.deepEqual(controller.selection, { requestProfile: "direct", modelProfile: "vpn" });
+});
+
+
+test("two named routes use their own environments and commit failures atomically", async (t) => {
+  const requests = { ...await proxyProfile(t), name: "requests_exit" };
+  const models = { ...await proxyProfile(t), name: "models_exit" };
+  const originalProxy = process.env.HTTPS_PROXY;
+  const controller = controllerFor(t, {
+    defaultRequestProfile: "direct",
+    profiles: [requests, models, { name: "offline", url: "http://127.0.0.1:0" }],
+  });
+  await controller.start();
+  await controller.select({ requestProfile: "requests_exit", modelProfile: "models_exit" });
+  assert.equal(process.env.HTTPS_PROXY, `${requests.url}/`);
+  controller.beforeModelRequest("https://model.invalid");
+  assert.equal(process.env.HTTPS_PROXY, `${models.url}/`);
+  controller.afterModelRequest();
+  assert.equal(process.env.HTTPS_PROXY, `${requests.url}/`);
+
+  await assert.rejects(controller.select({ requestProfile: "direct", modelProfile: "offline" }), /unavailable/);
+  assert.deepEqual(controller.selection, { requestProfile: "requests_exit", modelProfile: "models_exit" });
+  assert.deepEqual(controller.effective, controller.selection);
+  assert.equal(process.env.HTTPS_PROXY, `${requests.url}/`);
+
+  const cancellation = new AbortController();
+  const selection = controller.select({ requestProfile: "direct", modelProfile: "models_exit" }, cancellation.signal);
+  const rejected = assert.rejects(selection, /cancelled/);
+  await Promise.resolve();
+  await Promise.resolve();
+  cancellation.abort(new Error("cancelled"));
+  await rejected;
+  assert.deepEqual(controller.effective, { requestProfile: "requests_exit", modelProfile: "models_exit" });
+  assert.deepEqual(controller.selection, controller.effective);
+  assert.equal(process.env.HTTPS_PROXY, `${requests.url}/`);
+
+  await controller.select({ requestProfile: "direct" });
+  controller.beforeModelRequest("https://model.invalid");
+  assert.equal(process.env.HTTPS_PROXY, `${models.url}/`);
+  controller.afterModelRequest();
+  assert.equal(process.env.HTTPS_PROXY, originalProxy);
+  await controller.select({ requestProfile: "requests_exit", modelProfile: "direct" });
+  controller.beforeModelRequest("https://model.invalid");
+  assert.equal(process.env.HTTPS_PROXY, originalProxy);
+  controller.afterModelRequest();
+  assert.equal(process.env.HTTPS_PROXY, `${requests.url}/`);
+});
+
+test("auto fails closed and resolves independently for requests and models", async (t) => {
+  const reachable = await proxyProfile(t);
+  const controller = controllerFor(t, {
+    defaultRequestProfile: "direct",
+    defaultModelProfile: "auto",
+    profiles: [{ name: "offline", url: "http://127.0.0.1:0" }, reachable],
+  });
+  await controller.start();
+  assert.deepEqual(controller.effective, { requestProfile: "direct", modelProfile: "vpn" });
+  await controller.select({ requestProfile: "auto", modelProfile: "direct" });
+  assert.deepEqual(controller.effective, { requestProfile: "vpn", modelProfile: "direct" });
+  await controller.dispose();
+
+  const unavailable = controllerFor(t, {
+    profiles: [{ name: "offline", url: "http://127.0.0.1:0" }],
+    defaultModelProfile: "auto",
+  });
+  await unavailable.start();
+  assert.deepEqual(unavailable.effective, { requestProfile: "blocked", modelProfile: "blocked" });
+  await unavailable.select({ requestProfile: "direct" });
+  assert.deepEqual(unavailable.effective, { requestProfile: "direct", modelProfile: "blocked" });
+});
+
+test("legacy model proxy is reported and explicit named model selection overrides it", async (t) => {
+  const profile = await proxyProfile(t);
+  const flag = "PI_EGRESS_TEST_MODEL_PROXY";
+  const proxyVariable = "PI_EGRESS_TEST_MODEL_URL";
+  const previousFlag = process.env[flag];
+  const previousUrl = process.env[proxyVariable];
+  process.env[flag] = "1";
+  process.env[proxyVariable] = "http://127.0.0.1:1234";
+  t.after(() => {
+    for (const [name, value] of [[flag, previousFlag], [proxyVariable, previousUrl]]) {
+      if (value === undefined) {
+        delete process.env[name];
+      } else {
+        process.env[name] = value;
+      }
+    }
+  });
+  const controller = controllerFor(t, {
+    defaultRequestProfile: "direct",
+    profiles: [profile],
+    modelProxy: { activateEnv: flag, urlEnv: proxyVariable },
+  });
+  await controller.start();
+  assert.match(controller.status, /models: inherited model proxy \(requested: direct\)/);
+  const calls = [];
+  t.mock.method(ProxyAgent.prototype, "dispatch", function () {
+    calls.push(this);
+    return true;
+  });
+  controller.beforeModelRequest("https://model.invalid");
+  const sendModel = () => getGlobalDispatcher().dispatch({ origin: "https://model.invalid", path: "/", method: "GET" }, {});
+  sendModel();
+  const inherited = calls.at(-1);
+  await controller.select({ modelProfile: "vpn" });
+  assert.match(controller.status, /models: vpn \(requested: vpn\)/);
+  sendModel();
+  assert.notEqual(calls.at(-1), inherited);
+  await controller.select({ modelProfile: "direct" });
+  sendModel();
+  assert.equal(calls.at(-1), inherited);
+});
+
+test("invalid startup selection stays blocked rather than falling back", async (t) => {
+  const controller = controllerFor(t, { defaultRequestProfile: "direct", profiles: [] });
+  await assert.rejects(controller.start({ requestProfile: "removed", modelProfile: "direct" }), /Unknown/);
+  assert.deepEqual(controller.effective, { requestProfile: "blocked", modelProfile: "blocked" });
+  assert.throws(() => getGlobalDispatcher().dispatch({ origin: "https://public.invalid", path: "/", method: "GET" }, {}), /egress is blocked/);
 });

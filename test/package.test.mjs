@@ -54,7 +54,7 @@ test("npm tarball installs and loads as a Pi package", { timeout: 120_000 }, asy
     PI_TELEMETRY: "0",
     TERM: "dumb",
   };
-  await writeFile(env.PI_EGRESS_CONFIG, JSON.stringify({ defaultMode: "direct", profiles: [] }));
+  await writeFile(env.PI_EGRESS_CONFIG, JSON.stringify({ defaultRequestProfile: "direct", defaultModelProfile: "direct", profiles: [] }));
 
   // This test is part of prepack, so packing here must skip lifecycle scripts.
   const [archive] = JSON.parse(run("npm", [
@@ -184,7 +184,7 @@ test("npm tarball installs and loads as a Pi package", { timeout: 120_000 }, asy
   assert.equal(result.data.disposition, "handled");
   assert.ok(events.some((event) => {
     return event.type === "extension_ui_request" && event.method === "notify"
-      && event.message.includes("egress: direct (requested: direct)");
+      && event.message.includes("egress: requests: direct (requested: direct); models: direct (requested: direct)");
   }), JSON.stringify(events));
   assert.doesNotMatch(stderr, /Failed to load extension|Extension error/i);
 });

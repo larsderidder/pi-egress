@@ -5,7 +5,7 @@ const PROXY_KEYS = [
 
 type ProxyKey = typeof PROXY_KEYS[number];
 
-/** Restores the inherited environment rather than values written by a previous mode. */
+/** Restores the inherited environment rather than values written by a previous route. */
 export class ProxyEnvironment {
   private readonly original: Partial<Record<ProxyKey, string>> = {};
 

@@ -1,8 +1,8 @@
 import { debuglog } from "node:util";
 import { getGlobalDispatcher, ProxyAgent, setGlobalDispatcher } from "undici";
-import { modeLabel, parseMode, type EgressConfig, type ParsedMode } from "./config.ts";
+import { parseSelection, type EgressConfig, type EgressSelection } from "./config.ts";
 import { ProxyEnvironment } from "./environment.ts";
-import { EgressDispatcher, resolveEffectiveMode, targetHostname, type RoutingState } from "./routing.ts";
+import { EgressDispatcher, resolveEffectiveProfile, targetHostname, type RoutingState } from "./routing.ts";
 
 const debug = debuglog("pi-egress");
 
@@ -24,32 +24,32 @@ export class EgressController {
     this.config = config;
     this.names = new Set(config.profiles.map((profile) => profile.name));
     this.state = {
-      requested: config.defaultMode,
-      effective: "blocked",
+      requested: { requestProfile: config.defaultRequestProfile, modelProfile: config.defaultModelProfile },
+      effective: { requestProfile: "blocked", modelProfile: "blocked" },
       directDispatcher: getGlobalDispatcher(),
       profileDispatchers: new Map(),
     };
     this.wrapper = new EgressDispatcher(this.state);
   }
 
-  get mode(): string {
-    return modeLabel(this.state.requested);
+  get selection(): EgressSelection {
+    return { ...this.state.requested };
   }
 
-  get effectiveMode(): string {
-    return this.state.effective;
+  get effective(): EgressSelection {
+    return { ...this.state.effective };
+  }
+
+  get effectiveModelRoute(): string {
+    if (this.state.effective.modelProfile === "direct" && this.state.modelProxyDispatcher) {
+      return "inherited model proxy";
+    }
+    return this.state.effective.modelProfile;
   }
 
   get status(): string {
-    let modelRoute = "";
-    if (this.state.requested.routed !== "direct" && !this.state.requested.full) {
-      let route = "direct";
-      if (this.state.modelProxyDispatcher) {
-        route = "model proxy";
-      }
-      modelRoute = `; model backends: ${route}`;
-    }
-    let text = `egress: ${this.effectiveMode} (requested: ${this.mode}${modelRoute})`;
+    const requested = this.state.requested;
+    let text = `egress: requests: ${this.state.effective.requestProfile} (requested: ${requested.requestProfile}); models: ${this.effectiveModelRoute} (requested: ${requested.modelProfile})`;
     if (this.config.configError) {
       text += `; config: ${this.config.configError}`;
     }
@@ -57,21 +57,15 @@ export class EgressController {
   }
 
   get statusLabel(): string {
-    if (this.state.requested.full) {
-      return `${this.effectiveMode}-full`;
-    }
-    return this.effectiveMode;
+    return `requests: ${this.state.effective.requestProfile}; models: ${this.effectiveModelRoute}`;
   }
 
   /** Installs the blocked route before probing, so failed startup cannot leak public requests. */
-  async start(mode = modeLabel(this.config.defaultMode)): Promise<void> {
+  async start(selection: EgressSelection = this.selection): Promise<void> {
     if (this.started || this.disposed) {
       throw new Error("Egress session cannot be started again");
     }
-    const requested = parseMode(mode, this.names);
-    if (!requested) {
-      throw new Error("Unknown egress mode");
-    }
+    const requested = { ...selection };
     // Other extension factories can change the process environment and dispatcher before startup.
     this.environment = new ProxyEnvironment();
     this.state.directDispatcher = getGlobalDispatcher();
@@ -102,16 +96,30 @@ export class EgressController {
       throw this.initializationError;
     }
     debug("session started profiles=%d configFallback=%s", this.config.profiles.length, Boolean(this.config.configError));
-    await this.select(mode);
+    await this.select(requested);
   }
 
-  /** Serializes route changes and commits state only after the selected proxy is reachable. */
-  select(value: string, signal?: AbortSignal): Promise<string> {
-    const requested = parseMode(value, this.names);
-    if (!requested) {
-      return Promise.reject(new Error("Unknown egress mode"));
+  /** Validates selectors without accepting legacy compound names or empty changes. */
+  private validateSelection(update: Partial<EgressSelection>): Partial<EgressSelection> {
+    const next: Partial<EgressSelection> = {};
+    for (const key of ["requestProfile", "modelProfile"] as const) {
+      if (update[key] !== undefined) {
+        const profile = parseSelection(update[key], this.names);
+        if (!profile) {
+          throw new Error("Unknown egress profile");
+        }
+        next[key] = profile;
+      }
     }
-    return this.updateRoute(requested, signal);
+    if (next.requestProfile === undefined && next.modelProfile === undefined) {
+      throw new Error("Select at least one of requestProfile or modelProfile");
+    }
+    return next;
+  }
+
+  /** Serializes partial changes and commits both routes only after successful resolution. */
+  async select(update: Partial<EgressSelection>, signal?: AbortSignal): Promise<string> {
+    return this.updateRoute(this.validateSelection(update), signal);
   }
 
   /** Refreshes the route that is current when earlier selections have finished. */
@@ -119,8 +127,8 @@ export class EgressController {
     await this.updateRoute();
   }
 
-  /** Without an explicit selection, only auto mode needs another reachability probe. */
-  private updateRoute(requested?: ParsedMode, signal?: AbortSignal): Promise<string> {
+  /** Resolves changed, auto, and previously blocked routes before committing either selection. */
+  private updateRoute(update?: Partial<EgressSelection>, signal?: AbortSignal): Promise<string> {
     if (this.initializationError) {
       return Promise.reject(this.initializationError);
     }
@@ -133,16 +141,20 @@ export class EgressController {
         throw new Error("Egress session is not active");
       }
       cancellation.throwIfAborted();
-      const next = requested ?? this.state.requested;
-      if (requested || next.routed === "auto") {
-        const effective = await resolveEffectiveMode(next, this.config, cancellation);
-        // A shutdown or cancelled tool must not commit a route after its probe finishes.
-        cancellation.throwIfAborted();
-        this.state.requested = next;
-        this.state.effective = effective;
+      // Merge here, not at call time: earlier queued partial updates may change either route.
+      const next = { ...this.state.requested, ...update };
+      const effective = { ...this.state.effective };
+      for (const key of ["requestProfile", "modelProfile"] as const) {
+        if (update?.[key] !== undefined || next[key] === "auto" || effective[key] === "blocked") {
+          effective[key] = await resolveEffectiveProfile(next[key], this.config, cancellation);
+        }
       }
-      this.applyEnvironment();
-      debug("selected requested=%s effective=%s", this.mode, this.effectiveMode);
+      // A failed or cancelled probe must not commit either half of a selection.
+      cancellation.throwIfAborted();
+      this.state.requested = next;
+      this.state.effective = effective;
+      this.applyEnvironment(effective.requestProfile);
+      debug("selected requests=%s models=%s", next.requestProfile, next.modelProfile);
       return this.status;
     });
     // A rejected selection must not poison subsequent commands or shutdown.
@@ -156,23 +168,19 @@ export class EgressController {
       return;
     }
     this.state.modelHostname = targetHostname(baseUrl);
-    if (!this.state.requested.full && this.state.requested.routed !== "direct") {
-      this.environment.restore();
-      return;
-    }
-    this.applyEnvironment();
+    this.applyEnvironment(this.state.effective.modelProfile);
   }
 
   /** Reapplies tool routing after a provider finishes or aborts. */
   afterModelRequest(): void {
-    this.applyEnvironment();
+    this.applyEnvironment(this.state.effective.requestProfile);
   }
 
-  private applyEnvironment(): void {
+  private applyEnvironment(route: string): void {
     if (!this.started || this.disposed || !this.environment) {
       return;
     }
-    const profile = this.config.profiles.find((candidate) => candidate.name === this.state.effective);
+    const profile = this.config.profiles.find((candidate) => candidate.name === route);
     if (profile) {
       this.environment.apply(profile.url, this.config.noProxy);
     } else {

@@ -22,16 +22,17 @@ export interface Profile {
   connectTimeoutMs: number;
 }
 
-export interface ParsedMode {
-  routed: string;
-  full: boolean;
+export interface EgressSelection {
+  requestProfile: string;
+  modelProfile: string;
 }
 
 export interface EgressConfig {
   profiles: Profile[];
   noProxy: string[];
   modelProxy?: { activateEnv: string; urlEnv: string };
-  defaultMode: ParsedMode;
+  defaultRequestProfile: string;
+  defaultModelProfile: string;
   configError?: string;
 }
 
@@ -73,7 +74,7 @@ function parseProfile(value: unknown, timeout: number, source: string): Profile 
     name = record.name.trim().toLowerCase();
   }
   if (!PROFILE_NAME_PATTERN.test(name) || RESERVED_NAMES.has(name)) {
-    throw new Error(`${source}: profile names must match ${PROFILE_NAME_PATTERN} and cannot be reserved modes`);
+    throw new Error(`${source}: profile names must match ${PROFILE_NAME_PATTERN} and cannot be reserved names`);
   }
   if (typeof record.url !== "string" || !record.url.trim()) {
     throw new Error(`${source}: profile "${name}" is missing url`);
@@ -141,55 +142,73 @@ export function parseConfig(raw: unknown, source: string): EgressConfig {
     }
     modelProxy = { activateEnv: record.activateEnv, urlEnv: record.urlEnv };
   }
-  let mode = "auto";
-  if (root.defaultMode !== undefined) {
-    if (typeof root.defaultMode !== "string") {
-      throw new Error(`${source}: defaultMode must be a string`);
+  let requestProfile: unknown = "auto";
+  let modelProfile: unknown = "direct";
+  if (root.defaultRequestProfile === undefined && root.defaultModelProfile === undefined && root.defaultMode !== undefined) {
+    const legacy = migrateDefault(root.defaultMode, names);
+    if (!legacy) {
+      throw new Error(`${source}: invalid legacy defaultMode`);
     }
-    mode = root.defaultMode;
+    requestProfile = legacy.requestProfile;
+    modelProfile = legacy.modelProfile;
+  } else {
+    // Explicit defaults must validate, including null and non-string values.
+    if (root.defaultRequestProfile !== undefined) {
+      requestProfile = root.defaultRequestProfile;
+    }
+    if (root.defaultModelProfile !== undefined) {
+      modelProfile = root.defaultModelProfile;
+    }
   }
-  const defaultMode = parseMode(mode, names);
-  if (!defaultMode) {
-    throw new Error(`${source}: defaultMode must name a configured profile or built-in mode`);
+  const defaultRequestProfile = parseSelection(requestProfile, names);
+  const defaultModelProfile = parseSelection(modelProfile, names);
+  if (!defaultRequestProfile || !defaultModelProfile) {
+    throw new Error(`${source}: defaultRequestProfile and defaultModelProfile must name a configured profile, auto, or direct`);
   }
-  return { profiles, noProxy, modelProxy, defaultMode };
+  return { profiles, noProxy, modelProxy, defaultRequestProfile, defaultModelProfile };
 }
 
-/** Accepts built-in modes and the full/light variants of configured profile names. */
-export function parseMode(value: string, profileNames: Set<string>): ParsedMode | undefined {
-  const normalized = value.trim().toLowerCase();
-  if (normalized === "direct") {
-    return { routed: "direct", full: false };
-  }
-  if (normalized === "auto" || normalized === "light") {
-    return { routed: "auto", full: false };
-  }
-  if (normalized === "full") {
-    return { routed: "auto", full: true };
-  }
-  let name = normalized;
-  let full = false;
-  if (name.endsWith("-full")) {
-    name = name.slice(0, -5);
-    full = true;
-  } else if (name.endsWith("-light")) {
-    name = name.slice(0, -6);
-  }
-  if (!profileNames.has(name)) {
+/** Accepts one configured profile or a built-in selection, without compound variants. */
+export function parseSelection(value: unknown, profileNames: Set<string>): string | undefined {
+  if (typeof value !== "string") {
     return undefined;
   }
-  return { routed: name, full };
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "direct" || normalized === "auto" || profileNames.has(normalized)) {
+    return normalized;
+  }
+  return undefined;
 }
 
-/** Formats a requested mode using a value that can be selected again. */
-export function modeLabel(mode: ParsedMode): string {
-  if (mode.full && mode.routed === "auto") {
-    return "full";
+/** Reads old configuration defaults without exposing legacy variants in the public API. */
+function migrateDefault(value: unknown, names: Set<string>): EgressSelection | undefined {
+  if (typeof value !== "string") {
+    return undefined;
   }
-  if (mode.full) {
-    return `${mode.routed}-full`;
+  let name = value.trim().toLowerCase();
+  let modelProfile = "direct";
+  if (name === "full") {
+    name = "auto";
+    modelProfile = "auto";
+  } else if (name === "light") {
+    name = "auto";
+  } else if (name.endsWith("-full")) {
+    name = name.slice(0, -5);
+    if (!names.has(name)) {
+      return undefined;
+    }
+    modelProfile = name;
+  } else if (name.endsWith("-light")) {
+    name = name.slice(0, -6);
+    if (!names.has(name)) {
+      return undefined;
+    }
   }
-  return mode.routed;
+  const requestProfile = parseSelection(name, names);
+  if (!requestProfile || !parseSelection(modelProfile, names)) {
+    return undefined;
+  }
+  return { requestProfile, modelProfile };
 }
 
 /** Missing or invalid config retains the extension's direct-only fallback. */
@@ -206,12 +225,12 @@ export async function loadConfig(path = configFilePath()): Promise<EgressConfig>
     return parseConfig(raw, path);
   } catch (error) {
     if (error instanceof Error && "code" in error) {
-      configError = `${path}: config could not be read; only direct mode is available`;
+      configError = `${path}: config could not be read; only direct routing is available`;
     } else if (error instanceof Error) {
       configError = error.message;
     } else {
       configError = `${path}: config could not be loaded`;
     }
   }
-  return { profiles: [], noProxy: [...DEFAULT_NO_PROXY], defaultMode: { routed: "direct", full: false }, configError };
+  return { profiles: [], noProxy: [...DEFAULT_NO_PROXY], defaultRequestProfile: "direct", defaultModelProfile: "direct", configError };
 }

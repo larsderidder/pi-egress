@@ -1,6 +1,6 @@
 # pi-egress
 
-Route Pi's outbound traffic through configurable HTTP/HTTPS proxy profiles, selected per session with `/egress` or the `set_egress` tool. Routing covers the global undici dispatcher (including Node's `fetch`) and subprocesses that honor proxy environment variables.
+Select proxy profiles independently for Pi's requests and model calls using `/egress` or `set_egress`. Routing covers the global undici dispatcher, including Node's `fetch`, and subprocesses that honor proxy environment variables.
 
 ## Install
 
@@ -10,62 +10,50 @@ Requires Node.js 22.19.0 or newer and [Pi](https://pi.dev).
 pi install npm:pi-egress
 ```
 
-Create `~/.config/pi-egress/config.json` using [config.example.json](config.example.json) as a starting point, then set the proxy URLs to your running proxy endpoints. The extension connects to existing proxies; it does not start them. Restart Pi or run `/reload`, then use `/egress` to see the route or `/egress direct` to switch it.
+Create `~/.config/pi-egress/config.json` from [config.example.json](config.example.json), pointing its profiles at running HTTP/HTTPS proxies. The extension connects to existing proxies; it does not start them. Restart Pi or run `/reload` to load the configuration.
 
-If you previously loaded this extension through a symlink or an explicit extension path, remove that entry before enabling the npm package to avoid duplicate registrations.
+Use one installation method: remove any existing symlink or explicit extension path before enabling the npm package to avoid duplicate registrations.
 
-## How it works
+## Select routes
 
-The extension installs a wrapper as the global undici dispatcher and routes each request:
+Each selector accepts `auto`, `direct`, or a configured profile name:
 
-- Private-host bypass matches IP literals and local hostname suffixes: loopback, RFC 1918, link-local, CGNAT, `.local`, and `.ts.net`.
-- In normal modes, model backend traffic stays direct; tool and extension traffic goes through the selected proxy profile.
-- In `-full` modes, model traffic goes through the proxy too.
-- Proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, plus lowercase variants) are set or restored to match the route, so subprocesses follow it as well.
-- `auto` tries the profiles in config order and blocks public requests through the dispatcher if none is reachable. A named profile that is unreachable produces an error instead.
+```text
+/egress status
+/egress requests vpn
+/egress models cloud
+/egress requests vpn models direct
+```
 
-## Modes
+`/egress <profile>` changes requests only. The `set_egress` tool accepts `requestProfile`, `modelProfile`, or both, plus an optional `reason`:
 
-| Mode | Meaning |
-|------|---------|
-| `direct` | No profile proxy; restore inherited network settings |
-| `auto` | First reachable profile in config order |
-| `full` | `auto` with model traffic proxied too |
-| `<profile>` | That specific profile |
-| `<profile>-full` | That profile with model traffic proxied too |
-| `<profile>-light` | Alias for `<profile>` |
+```json
+{"requestProfile": "vpn", "modelProfile": "cloud"}
+```
 
-Mode changes apply to the current session. `/reload` retains the selected mode; a new session starts with `defaultMode`.
+Omitted selectors keep their current value. Changes to both selectors are atomic; an unreachable named profile or cancellation leaves both previous routes intact. Status shows the requested and effective routes for each selector.
 
-## Config
+Selections apply to the current session. `/reload` retains both selections; a new session uses `defaultRequestProfile` and `defaultModelProfile` from configuration, which default to `auto` and `direct` respectively.
 
-The config file is resolved from the `PI_EGRESS_CONFIG` environment variable, or defaults to `pi-egress/config.json` under the XDG config home (`~/.config/pi-egress/config.json`).
+## Routing
 
-See `config.example.json` for a working example.
+`auto` tries profiles in configuration order and picks the first reachable endpoint, independently for each selector. It probes again before each agent run; if none is reachable, that route blocks public requests through the dispatcher. An unreachable named selection reports an error.
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `profiles` | array | required | Proxy profiles, tried in listed order for `auto` |
-| `defaultMode` | string | `auto` | Mode applied at session start |
-| `noProxy` | string[] | localhost, loopback, private ranges, CGNAT, `.local`, `.ts.net` | Exported through `NO_PROXY` for proxy-aware subprocesses |
-| `connectTimeoutMs` | number | `750` | Default reachability check timeout |
-| `modelProxy` | object | absent | Route model backends through a pre-existing proxy when `activateEnv` equals `1`; the proxy URL is read from the environment variable named by `urlEnv` (checked at both cases) |
+Model traffic is identified by the hostname of the active model's endpoint. Private-host bypass takes precedence over both routes: loopback, RFC 1918, link-local, CGNAT, `.localhost`, `.local`, and `.ts.net` destinations stay on Pi's inherited dispatcher. Private IP matching covers literal addresses; public hostnames follow their selected route.
 
-Each profile:
+Proxy environment variables normally follow the request route; `direct` restores the settings inherited at startup. Before a model request they follow the model route, then return to the request route when the assistant response ends or the agent stops. Subprocess routing depends on the child's support for `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and their lowercase variants.
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `name` | string | required | Lowercase identifier matching `^[a-z0-9_]+$`; built-in mode names are reserved |
-| `label` | string | `name` | Human-readable name for error messages |
-| `url` | string | required | Proxy URL, `http` or `https` |
-| `proxyTunnel` | boolean | `true` | Passed to undici `ProxyAgent` |
-| `connectTimeoutMs` | number | global value | Per-profile reachability check timeout |
+For existing setups, `modelProxy` can supply an inherited model proxy when its `activateEnv` variable equals `1`; `urlEnv` names the variable containing the proxy URL. It applies when the model selector is `direct`, and status labels it `inherited model proxy`. A named model profile overrides it.
 
-A missing or invalid config file does not break the extension: it falls back to direct-only mode and reports the problem in `/egress` status.
+## Configuration
+
+`PI_EGRESS_CONFIG` overrides the configuration path; otherwise the extension uses `pi-egress/config.json` under the XDG config home, normally `~/.config`.
+
+See [config.example.json](config.example.json) for profile definitions and [src/config.ts](src/config.ts) for validation, timeout settings, and default subprocess bypass entries. A missing or invalid file falls back to direct routing for both selectors and reports the configuration problem in status.
 
 ## Debugging
 
-Start Pi with `NODE_DEBUG=pi-egress pi`. Diagnostics go to stderr and record mode changes, proxy probe outcomes, request route selection, and session cleanup. URLs and request contents are omitted.
+Start Pi with `NODE_DEBUG=pi-egress pi`. Diagnostics go to stderr and record route changes, proxy probe outcomes, request routing, and cleanup, without URLs or request contents.
 
 ## Development
 
@@ -76,6 +64,6 @@ npm test
 npm pack
 ```
 
-`npm pack` checks types and runs the tests, including the package installation test, before creating the npm tarball. The package ships TypeScript modules, which Pi loads directly, and declares undici as a runtime dependency. Pi supplies the host API and TypeBox.
+`npm pack` checks types and runs tests before creating the tarball. The package ships TypeScript modules, which Pi loads directly, and declares undici as a runtime dependency. Pi supplies the host API and TypeBox.
 
-The installation test registers the tarball with `pi install` in a temporary Pi configuration and checks extension loading and `/egress` through RPC without calling a model. Run it on its own with `npm run test:package`.
+The package installation test uses temporary Pi configuration and exercises `/egress` through RPC without calling a model. Run it separately with `npm run test:package`.
