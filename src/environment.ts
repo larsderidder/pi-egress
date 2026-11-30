@@ -5,6 +5,12 @@ const PROXY_KEYS = [
 
 type ProxyKey = typeof PROXY_KEYS[number];
 
+const PRIVATE_NO_PROXY = [
+  "localhost", ".localhost", "127.0.0.1", "127.0.0.0/8", "::1", ".local", ".ts.net",
+  "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10",
+  "fc00::/7", "fe80::/10",
+];
+
 /** Restores the inherited environment rather than values written by a previous route. */
 export class ProxyEnvironment {
   private readonly original: Partial<Record<ProxyKey, string>> = {};
@@ -37,14 +43,22 @@ export class ProxyEnvironment {
   }
 
   /** Sets the common proxy variables for children that support them. */
-  apply(url: string, noProxy: string[]): void {
+  apply(url: string, noProxy: string[], inheritBypass = true): void {
     for (const key of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) {
       this.env[key] = url;
     }
-    const inherited = [this.original.NO_PROXY ?? "", this.original.no_proxy ?? ""].join(",");
+    let inherited = "";
+    if (inheritBypass) {
+      inherited = [this.original.NO_PROXY ?? "", this.original.no_proxy ?? ""].join(",");
+    }
     const hosts = new Set([...inherited.split(","), ...noProxy].map((host) => host.trim()).filter(Boolean));
     this.env.NO_PROXY = [...hosts].join(",");
     this.env.no_proxy = this.env.NO_PROXY;
+  }
+
+  /** Blocked routes must not inherit public or wildcard bypasses, including configured ones. */
+  applyBlocked(url: string): void {
+    this.apply(url, PRIVATE_NO_PROXY, false);
   }
 
   /** Removes variables that were absent when the extension started. */

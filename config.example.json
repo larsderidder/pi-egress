@@ -1,16 +1,21 @@
 {
-  "defaultRequestProfile": "auto",
+  "defaultRequestProfile": "global",
   "defaultModelProfile": "direct",
   "connectTimeoutMs": 750,
+  "fallbackConnectTimeoutMs": 15000,
+  "requestFallbacks": {
+    "global": ["proton", "direct"]
+  },
   "profiles": [
     {
-      "name": "vpn",
-      "label": "Local VPN proxy",
-      "url": "http://127.0.0.1:8080"
+      "name": "global",
+      "label": "Primary proxy",
+      "url": "http://127.0.0.1:8080",
+      "fallbackConnectStatuses": [409, 502, 503, 504]
     },
     {
-      "name": "cloud",
-      "label": "Cloud exit proxy",
+      "name": "proton",
+      "label": "VPN proxy",
       "url": "http://127.0.0.1:8081",
       "proxyTunnel": true,
       "connectTimeoutMs": 1500

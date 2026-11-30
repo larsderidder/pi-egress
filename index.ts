@@ -59,7 +59,10 @@ export default async function egressExtension(pi: ExtensionAPI): Promise<void> {
   }
 
   function details() {
-    return { requested: controller.selection, effective: controller.effective, effectiveModelRoute: controller.effectiveModelRoute };
+    return {
+      requested: controller.selection, effective: controller.effective, effectiveModelRoute: controller.effectiveModelRoute,
+      requestChain: controller.requestChain, lastRequestHop: controller.lastRequestHop,
+    };
   }
 
   pi.registerCommand("egress", {

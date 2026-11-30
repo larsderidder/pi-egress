@@ -22,6 +22,7 @@ export interface RoutingState {
   profileDispatchers: Map<string, Dispatcher>;
   modelProxyDispatcher?: Dispatcher;
   modelHostname?: string;
+  requestDispatchers?: Map<string, Dispatcher>;
 }
 
 /** Includes IPv4-mapped IPv6 addresses and the full IPv6 link-local range. */
@@ -80,6 +81,9 @@ export class EgressDispatcher extends Dispatcher {
         }
       } else {
         dispatcher = state.profileDispatchers.get(profile);
+        if (!isModel && state.requestDispatchers?.has(profile)) {
+          dispatcher = state.requestDispatchers.get(profile);
+        }
       }
       debug("request route=%s model=%s", profile, Boolean(isModel));
     }

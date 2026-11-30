@@ -20,6 +20,7 @@ export interface Profile {
   port: number;
   proxyTunnel: boolean;
   connectTimeoutMs: number;
+  fallbackConnectStatuses?: number[];
 }
 
 export interface EgressSelection {
@@ -34,6 +35,8 @@ export interface EgressConfig {
   defaultRequestProfile: string;
   defaultModelProfile: string;
   configError?: string;
+  requestFallbacks?: Record<string, string[]>;
+  fallbackConnectTimeoutMs?: number;
 }
 
 /** Resolves the shared config path independently of Pi's installation directory. */
@@ -92,6 +95,16 @@ function parseProfile(value: unknown, timeout: number, source: string): Profile 
   if (record.proxyTunnel !== undefined && typeof record.proxyTunnel !== "boolean") {
     throw new Error(`${source}: profile "${name}" proxyTunnel must be a boolean`);
   }
+  let fallbackConnectStatuses: number[] | undefined;
+  if (record.fallbackConnectStatuses !== undefined) {
+    const statuses = record.fallbackConnectStatuses;
+    const allowed = new Set([409, 502, 503, 504]);
+    if (!Array.isArray(statuses) || statuses.length === 0 || statuses.length > allowed.size
+      || statuses.some((status) => !allowed.has(status)) || new Set(statuses).size !== statuses.length) {
+      throw new Error(`${source}: profile "${name}" fallbackConnectStatuses must be a nonempty unique subset of 409, 502, 503, 504`);
+    }
+    fallbackConnectStatuses = [...statuses];
+  }
   let label = name;
   if (typeof record.label === "string" && record.label.trim()) {
     label = record.label.trim();
@@ -111,7 +124,41 @@ function parseProfile(value: unknown, timeout: number, source: string): Profile 
     port,
     proxyTunnel: record.proxyTunnel ?? true,
     connectTimeoutMs: connectTimeout(record.connectTimeoutMs, timeout, source),
+    fallbackConnectStatuses,
   };
+}
+
+/** Validates each primary's explicit, non-recursive fallback order. */
+function requestFallbacks(value: unknown, profiles: Profile[], source: string): Record<string, string[]> | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const record = asRecord(value);
+  if (!record) {
+    throw new Error(`${source}: requestFallbacks must be an object`);
+  }
+  const names = new Set(profiles.map((profile) => profile.name));
+  const chains: Record<string, string[]> = Object.create(null);
+  for (const [primary, tail] of Object.entries(record)) {
+    if (!names.has(primary) || !Array.isArray(tail) || tail.length === 0 || tail.length > profiles.length) {
+      throw new Error(`${source}: requestFallbacks requires configured primary names and nonempty ordered arrays`);
+    }
+    const seen = new Set([primary]);
+    for (const [index, name] of tail.entries()) {
+      if (typeof name !== "string" || (!names.has(name) && name !== "direct") || seen.has(name)
+        || (name === "direct" && index !== tail.length - 1)) {
+        throw new Error(`${source}: requestFallbacks contains an unknown, repeated, or nonterminal direct route`);
+      }
+      seen.add(name);
+    }
+    for (const profile of profiles) {
+      if (seen.has(profile.name) && !profile.proxyTunnel) {
+        throw new Error(`${source}: requestFallbacks requires proxyTunnel: true for every chain profile`);
+      }
+    }
+    chains[primary] = [...tail];
+  }
+  return { ...chains };
 }
 
 /** Validates configuration without echoing proxy URLs or malformed JSON contents. */
@@ -125,6 +172,15 @@ export function parseConfig(raw: unknown, source: string): EgressConfig {
   const names = new Set(profiles.map((profile) => profile.name));
   if (names.size !== profiles.length) {
     throw new Error(`${source}: profile names must be unique`);
+  }
+  const fallbacks = requestFallbacks(root.requestFallbacks, profiles, source);
+  let fallbackConnectTimeoutMs = 15000;
+  if (root.fallbackConnectTimeoutMs !== undefined) {
+    const value = root.fallbackConnectTimeoutMs;
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0 || value > 300000) {
+      throw new Error(`${source}: fallbackConnectTimeoutMs must be an integer between 1 and 300000`);
+    }
+    fallbackConnectTimeoutMs = value;
   }
   let noProxy = [...DEFAULT_NO_PROXY];
   if (root.noProxy !== undefined) {
@@ -165,7 +221,7 @@ export function parseConfig(raw: unknown, source: string): EgressConfig {
   if (!defaultRequestProfile || !defaultModelProfile) {
     throw new Error(`${source}: defaultRequestProfile and defaultModelProfile must name a configured profile, auto, or direct`);
   }
-  return { profiles, noProxy, modelProxy, defaultRequestProfile, defaultModelProfile };
+  return { profiles, noProxy, modelProxy, defaultRequestProfile, defaultModelProfile, requestFallbacks: fallbacks, fallbackConnectTimeoutMs };
 }
 
 /** Accepts one configured profile or a built-in selection, without compound variants. */
@@ -211,9 +267,10 @@ function migrateDefault(value: unknown, names: Set<string>): EgressSelection | u
   return { requestProfile, modelProfile };
 }
 
-/** Missing or invalid config retains the extension's direct-only fallback. */
+/** Missing config permits direct installation; rejected or unreadable existing policy fails closed. */
 export async function loadConfig(path = configFilePath()): Promise<EgressConfig> {
   let configError: string;
+  let defaultProfile = "auto";
   try {
     const text = await readFile(path, "utf8");
     let raw: unknown;
@@ -224,13 +281,16 @@ export async function loadConfig(path = configFilePath()): Promise<EgressConfig>
     }
     return parseConfig(raw, path);
   } catch (error) {
-    if (error instanceof Error && "code" in error) {
-      configError = `${path}: config could not be read; only direct routing is available`;
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+      defaultProfile = "direct";
+      configError = `${path}: config not found; only direct routing is available`;
+    } else if (error instanceof Error && "code" in error) {
+      configError = `${path}: config could not be read; public request and model routing is blocked`;
     } else if (error instanceof Error) {
-      configError = error.message;
+      configError = `${error.message}; public request and model routing is blocked`;
     } else {
-      configError = `${path}: config could not be loaded`;
+      configError = `${path}: config could not be loaded; public request and model routing is blocked`;
     }
   }
-  return { profiles: [], noProxy: [...DEFAULT_NO_PROXY], defaultRequestProfile: "direct", defaultModelProfile: "direct", configError };
+  return { profiles: [], noProxy: [...DEFAULT_NO_PROXY], defaultRequestProfile: defaultProfile, defaultModelProfile: defaultProfile, configError };
 }
