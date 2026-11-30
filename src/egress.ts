@@ -1,8 +1,9 @@
 import { createServer, type Server } from "node:http";
 import { debuglog } from "node:util";
-import { getGlobalDispatcher, ProxyAgent, setGlobalDispatcher } from "undici";
+import { getGlobalDispatcher, ProxyAgent } from "undici";
 import { parseSelection, type EgressConfig, type EgressSelection } from "./config.ts";
-import { ProxyEnvironment } from "./environment.ts";
+import { DispatcherLease } from "./dispatcher.ts";
+import type { ProxyEnvironment } from "./environment.ts";
 import { RequestFallback } from "./fallback.ts";
 import { EgressDispatcher, endpointAvailable, resolveEffectiveProfile, targetHostname, type RoutingState } from "./routing.ts";
 
@@ -14,6 +15,8 @@ export class EgressController {
   private readonly state: RoutingState;
   private readonly wrapper: EgressDispatcher;
   private environment?: ProxyEnvironment;
+  private lease?: DispatcherLease;
+  private modelEnvironment = false;
   private readonly shutdown = new AbortController();
   private disposal?: Promise<void>;
   private readonly names: Set<string>;
@@ -98,11 +101,22 @@ export class EgressController {
       throw new Error("Egress session cannot be started again");
     }
     // Other extension factories can change the process environment and dispatcher before startup.
-    this.environment = new ProxyEnvironment();
-    this.state.directDispatcher = getGlobalDispatcher();
+    this.lease = new DispatcherLease(this.wrapper, async () => {
+      await this.denyStart;
+      if (!this.lease?.active) {
+        return;
+      }
+      if (this.modelEnvironment) {
+        this.applyEnvironment(this.state.effective.modelProfile, false);
+      } else {
+        this.applyEnvironment(this.state.effective.requestProfile);
+      }
+    });
+    this.environment = this.lease.environment;
+    this.state.directDispatcher = this.lease.directDispatcher;
     this.state.requested = { ...selection };
     this.started = true;
-    setGlobalDispatcher(this.wrapper);
+    this.lease.activate();
     try {
       this.denyStart = this.startDenyProxy();
       await this.denyStart;
@@ -161,6 +175,13 @@ export class EgressController {
     await this.updateRoute();
   }
 
+  /** Pi can replace the global dispatcher after reload; keep the original direct route. */
+  private restoreDispatcher(): void {
+    if (this.started && !this.disposed) {
+      this.lease?.activate();
+    }
+  }
+
   /** Resolves changed, auto, and previously blocked routes before committing either selection. */
   private updateRoute(update?: Partial<EgressSelection>, signal?: AbortSignal): Promise<string> {
     if (this.initializationError) {
@@ -175,6 +196,7 @@ export class EgressController {
         throw new Error("Egress session is not active");
       }
       cancellation.throwIfAborted();
+      this.restoreDispatcher();
       // Merge here, not at call time: earlier queued partial updates may change either route.
       const next = { ...this.state.requested, ...update };
       const effective = { ...this.state.effective };
@@ -215,6 +237,7 @@ export class EgressController {
         }
       }
       cancellation.throwIfAborted();
+      this.restoreDispatcher();
       this.state.requested = next;
       this.state.effective = effective;
       this.requestEnvironment = requestEnvironment;
@@ -233,11 +256,13 @@ export class EgressController {
       return;
     }
     this.state.modelHostname = targetHostname(baseUrl);
+    this.restoreDispatcher();
     this.applyEnvironment(this.state.effective.modelProfile, false);
   }
 
   /** Reapplies tool routing after a provider finishes or aborts. */
   afterModelRequest(): void {
+    this.restoreDispatcher();
     this.applyEnvironment(this.state.effective.requestProfile);
   }
 
@@ -245,6 +270,7 @@ export class EgressController {
     if (!this.started || this.disposed || !this.environment) {
       return;
     }
+    this.modelEnvironment = !requests;
     if (requests && this.requestTail(route)) {
       route = this.lastRequestHop ?? this.requestEnvironment;
     }
@@ -290,6 +316,9 @@ export class EgressController {
     if (this.disposal) {
       return this.disposal;
     }
+    if (this.lease?.active && this.denyUrl) {
+      this.environment?.applyBlocked(this.denyUrl);
+    }
     this.disposed = true;
     this.shutdown.abort(new Error("Egress session is not active"));
     this.disposal = this.releaseResources();
@@ -297,12 +326,9 @@ export class EgressController {
   }
 
   private async releaseResources(): Promise<void> {
+    await this.lease?.release();
     await this.pending;
     await this.denyStart?.catch(() => undefined);
-    if (getGlobalDispatcher() === this.wrapper) {
-      setGlobalDispatcher(this.state.directDispatcher);
-    }
-    this.environment?.restore();
     if (this.denyServer) {
       const server = this.denyServer;
       const closed = new Promise<void>((resolve) => server.close(() => resolve()));
@@ -321,6 +347,7 @@ export class EgressController {
     this.state.profileDispatchers.clear();
     this.state.requestDispatchers?.clear();
     this.fallbacks.clear();
+    this.state.modelProxyDispatcher = undefined;
     debug("session stopped agents=%d", count);
   }
 }

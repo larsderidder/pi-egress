@@ -64,7 +64,7 @@ test("npm tarball installs and loads as a Pi package", { timeout: 120_000 }, asy
     return file.path;
   }).sort(), [
     "LICENSE", "README.md", "config.example.json", "index.ts", "package.json",
-    "src/config.ts", "src/egress.ts", "src/environment.ts", "src/fallback.ts", "src/routing.ts",
+    "src/config.ts", "src/dispatcher.ts", "src/egress.ts", "src/environment.ts", "src/fallback.ts", "src/routing.ts",
   ]);
 
   const consumer = join(directory, "consumer");
